@@ -38,7 +38,7 @@ struct RootView: View {
 
                     Button("Попробовать снова") {
                         Task {
-                            await authState.loadSavedToken()
+                            await authState.retryLogin()
                         }
                     }
 
@@ -70,7 +70,8 @@ struct RootView: View {
 }
 
 #Preview {
+    let authState = AuthState()
     RootView()
-        .environmentObject(AuthState())
-        .environmentObject(PlayerService())
+        .environmentObject(authState)
+        .environmentObject(PlayerService(authState: authState))
 }

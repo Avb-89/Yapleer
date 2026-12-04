@@ -10,8 +10,7 @@ import AppKit
 
 @main
 struct YapleerApp: App {
-    @StateObject private var player = PlayerService()
-    @StateObject private var authState = AuthState()
+    @StateObject private var player = PlayerService(authState: AuthState())
 
     init() {
         NSApplication.shared.setActivationPolicy(.accessory)
@@ -21,9 +20,9 @@ struct YapleerApp: App {
         MenuBarExtra {
             RootView()
                 .environmentObject(player)
-                .environmentObject(authState)
+                .environmentObject(player.authState)
         } label: {
-            Image(systemName: player.isPlaying ? "flame.fill" : "flame")
+            Image(systemName: player.playbackSymbol)
         }
         .menuBarExtraStyle(.window)
     }

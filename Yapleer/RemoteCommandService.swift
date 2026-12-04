@@ -13,10 +13,6 @@ final class RemoteCommandService {
 
     private init() {}
 
-    private func yandexToken() -> String {
-        (try? KeychainService.shared.readYandexToken()) ?? ""
-    }
-
     func configure(playerService: PlayerService) {
         let commandCenter = MPRemoteCommandCenter.shared()
 
@@ -28,7 +24,7 @@ final class RemoteCommandService {
 
         commandCenter.playCommand.addTarget { _ in
             Task { @MainActor in
-                await playerService.togglePlayPause(yandexToken: self.yandexToken())
+                await playerService.togglePlayPause()
             }
             return .success
         }
@@ -42,21 +38,21 @@ final class RemoteCommandService {
 
         commandCenter.togglePlayPauseCommand.addTarget { _ in
             Task { @MainActor in
-                await playerService.togglePlayPause(yandexToken: self.yandexToken())
+                await playerService.togglePlayPause()
             }
             return .success
         }
 
         commandCenter.nextTrackCommand.addTarget { _ in
             Task { @MainActor in
-                await playerService.next(yandexToken: self.yandexToken())
+                await playerService.next()
             }
             return .success
         }
 
         commandCenter.previousTrackCommand.addTarget { _ in
             Task { @MainActor in
-                await playerService.previous(yandexToken: self.yandexToken())
+                playerService.previous()
             }
             return .success
         }

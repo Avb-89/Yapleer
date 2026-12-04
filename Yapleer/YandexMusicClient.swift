@@ -9,20 +9,40 @@ import Foundation
 import CryptoKit
 
 struct YandexAccountStatus {
+    let id: String?
     let login: String?
     let displayName: String?
 }
 
-struct YandexTrackInfo {
-    let title: String
-    let artist: String
-    let directURL: URL
+struct TrackCandidate: Sendable {
+    let id: String
+    let title: String?
+    let artist: String?
+}
+
+struct TrackCandidateBatch: Sendable {
+    let tracks: [TrackCandidate]
+    let startsNewCycle: Bool
+}
+
+enum PlaybackSourceError: Error {
+    case emptyFavorites
+}
+
+enum TrackRating: Equatable {
+    case like
+    case unlike
+
+    var endpoint: String {
+        switch self {
+        case .like: "likes/tracks/add-multiple"
+        case .unlike: "likes/tracks/remove"
+        }
+    }
 }
 
 final class YandexMusicClient {
     private let token: String
-    private static var waveQueue: [[String: Any]] = []
-    private static var waveQueueIndex = 0
 
     init(token: String) {
         self.token = token.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -41,46 +61,13 @@ final class YandexMusicClient {
         let account = result?["account"] as? [String: Any]
 
         return YandexAccountStatus(
+            id: stringify(account?["uid"]),
             login: account?["login"] as? String,
             displayName: account?["displayName"] as? String
         )
     }
 
-    func fetchMyWaveTrack() async throws -> YandexTrackInfo {
-        if Self.waveQueue.isEmpty || Self.waveQueueIndex >= Self.waveQueue.count {
-            Self.waveQueue = try await fetchMyWaveSequence()
-            Self.waveQueueIndex = 0
-        }
-
-        guard Self.waveQueueIndex < Self.waveQueue.count else {
-            throw URLError(.cannotParseResponse)
-        }
-
-        let sequenceItem = Self.waveQueue[Self.waveQueueIndex]
-        Self.waveQueueIndex += 1
-
-        guard let trackJSON = sequenceItem["track"] as? [String: Any] else {
-            throw URLError(.cannotParseResponse)
-        }
-
-        guard let trackId = stringify(trackJSON["id"]), !trackId.isEmpty else {
-            throw URLError(.cannotParseResponse)
-        }
-
-        let title = trackJSON["title"] as? String ?? "Без названия"
-        let artistsJSON = trackJSON["artists"] as? [[String: Any]] ?? []
-        let artist = artistsJSON.compactMap { $0["name"] as? String }.joined(separator: ", ")
-
-        let directURL = try await fetchDirectURL(trackId: trackId)
-
-        return YandexTrackInfo(
-            title: title,
-            artist: artist.isEmpty ? "Yandex Music" : artist,
-            directURL: directURL
-        )
-    }
-
-    private func fetchMyWaveSequence() async throws -> [[String: Any]] {
+    func fetchMyWaveCandidates() async throws -> [TrackCandidate] {
         let stationURL = URL(string: "https://api.music.yandex.net/rotor/station/user:onyourwave/tracks?settings2=true")!
         var stationRequest = authorizedRequest(url: stationURL)
         stationRequest.httpMethod = "GET"
@@ -92,15 +79,98 @@ final class YandexMusicClient {
         let result = stationJSON?["result"] as? [String: Any]
         let sequence = result?["sequence"] as? [[String: Any]] ?? []
 
-        guard !sequence.isEmpty else {
+        let candidates = sequence.compactMap { item -> TrackCandidate? in
+            guard let track = item["track"] as? [String: Any] else { return nil }
+            return makeCandidate(from: track)
+        }
+
+        guard !candidates.isEmpty else {
             throw URLError(.cannotParseResponse)
         }
 
-        return sequence
+        return candidates
     }
 
-    private func fetchDirectURL(trackId: String) async throws -> URL {
-        let downloadInfoURL = URL(string: "https://api.music.yandex.net/tracks/\(trackId)/download-info")!
+    func fetchFavoriteTrackIDs(accountID: String) async throws -> [String] {
+        guard let url = URL(string: "https://api.music.yandex.net/users/\(accountID)/likes/tracks?if-modified-since-revision=0") else {
+            throw URLError(.badURL)
+        }
+
+        let (data, response) = try await URLSession.shared.data(for: authorizedRequest(url: url))
+        try validateHTTPResponse(response)
+
+        let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        let result = json?["result"] as? [String: Any]
+        let library = result?["library"] as? [String: Any]
+        guard let tracks = library?["tracks"] as? [[String: Any]] else {
+            throw URLError(.cannotParseResponse)
+        }
+
+        var seenIDs = Set<String>()
+        return tracks.compactMap { item in
+            guard let id = stringify(item["id"]), !id.isEmpty, seenIDs.insert(id).inserted else {
+                return nil
+            }
+            return id
+        }
+    }
+
+    func setTrackRating(_ rating: TrackRating, trackID: String, accountID: String) async throws {
+        guard let url = URL(string: "https://api.music.yandex.net/users/\(accountID)/\(rating.endpoint)") else {
+            throw URLError(.badURL)
+        }
+        var form = URLComponents()
+        form.queryItems = [URLQueryItem(name: "track-ids", value: trackID)]
+        var request = authorizedRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.httpBody = form.percentEncodedQuery?.data(using: .utf8)
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        try validateHTTPResponse(response)
+        let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        let result = json?["result"] as? [String: Any]
+        guard let revision = result?["revision"], !(revision is NSNull) else {
+            throw URLError(.cannotParseResponse)
+        }
+    }
+
+    func fetchTrackMetadata(id: String) async throws -> TrackCandidate? {
+        let url = URL(string: "https://api.music.yandex.net/tracks")!
+        var form = URLComponents()
+        form.queryItems = [
+            URLQueryItem(name: "track-ids", value: id),
+            URLQueryItem(name: "with-positions", value: "true")
+        ]
+        var request = authorizedRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.httpBody = form.percentEncodedQuery?.data(using: .utf8)
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        try validateHTTPResponse(response)
+
+        let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        let tracks = json?["result"] as? [[String: Any]]
+        guard let track = tracks?.first(where: { stringify($0["id"]) == id }) else { return nil }
+        return makeCandidate(from: track)
+    }
+
+    private func makeCandidate(from track: [String: Any]) -> TrackCandidate? {
+        guard let id = stringify(track["id"]), !id.isEmpty else { return nil }
+        let artists = track["artists"] as? [[String: Any]] ?? []
+        let artist = artists.compactMap { $0["name"] as? String }.joined(separator: ", ")
+        return TrackCandidate(
+            id: id,
+            title: track["title"] as? String ?? "Без названия",
+            artist: artist.isEmpty ? "Yandex Music" : artist
+        )
+    }
+
+    func fetchDirectURL(trackId: String) async throws -> URL {
+        guard let downloadInfoURL = URL(string: "https://api.music.yandex.net/tracks/\(trackId)/download-info") else {
+            throw URLError(.badURL)
+        }
         var downloadInfoRequest = authorizedRequest(url: downloadInfoURL)
         downloadInfoRequest.httpMethod = "GET"
 
@@ -188,6 +258,153 @@ final class YandexMusicClient {
     private func md5Hex(_ value: String) -> String {
         let digest = Insecure.MD5.hash(data: Data(value.utf8))
         return digest.map { String(format: "%02hhx", $0) }.joined()
+    }
+}
+
+@MainActor
+final class FavoritesTrackSource {
+    var excludedIDs: Set<String> = []
+
+    private var accountID: String?
+    private var shuffledIDs: [String] = []
+    private var nextIndex = 0
+    private let batchSize = 5
+
+    init(accountID: String?) {
+        self.accountID = accountID
+    }
+
+    func nextBatch(client: YandexMusicClient) async throws -> TrackCandidateBatch {
+        let remainingTracks = takeBatch()
+        if !remainingTracks.isEmpty {
+            return TrackCandidateBatch(tracks: remainingTracks, startsNewCycle: false)
+        }
+
+        if accountID == nil {
+            accountID = try await client.fetchAccountStatus().id
+        }
+        guard let accountID else { throw URLError(.cannotParseResponse) }
+
+        let ids = try await client.fetchFavoriteTrackIDs(accountID: accountID)
+        try Task.checkCancellation()
+        shuffledIDs = ids.shuffled()
+        nextIndex = 0
+        let tracks = takeBatch()
+        guard !tracks.isEmpty else { throw PlaybackSourceError.emptyFavorites }
+        return TrackCandidateBatch(tracks: tracks, startsNewCycle: true)
+    }
+
+    private func takeBatch() -> [TrackCandidate] {
+        var tracks: [TrackCandidate] = []
+        while nextIndex < shuffledIDs.count, tracks.count < batchSize {
+            let id = shuffledIDs[nextIndex]
+            nextIndex += 1
+            if !excludedIDs.contains(id) {
+                tracks.append(TrackCandidate(id: id, title: nil, artist: nil))
+            }
+        }
+        return tracks
+    }
+}
+
+@MainActor
+final class TrackSelectionQueue {
+    typealias BatchLoader = @MainActor () async throws -> TrackCandidateBatch
+
+    var excludedIDs: Set<String> = []
+
+    private let historyLimit = 100
+    private var recentIDs: [String] = []
+    private var candidates: [TrackCandidate] = []
+    private var lastQueuedTrackID: String?
+    private var pendingBatch: Task<TrackCandidateBatch, Error>?
+
+    func markPlayed(_ id: String, fromQueue: Bool = false) {
+        if fromQueue {
+            lastQueuedTrackID = id
+        }
+        recentIDs.removeAll { $0 == id }
+        recentIDs.append(id)
+        if recentIDs.count > historyLimit {
+            recentIDs.removeFirst(recentIDs.count - historyLimit)
+        }
+    }
+
+    func prepareIfNeeded(loadBatch: @escaping BatchLoader) {
+        guard freshIndex == nil else { return }
+        _ = prepareBatch(loadBatch: loadBatch)
+    }
+
+    func cancelPreparation() {
+        pendingBatch?.cancel()
+        pendingBatch = nil
+    }
+
+    func takeNext(loadBatch: @escaping BatchLoader) async throws -> TrackCandidate {
+        if let freshIndex {
+            return candidates.remove(at: freshIndex)
+        }
+
+        var repeats = candidates
+        let requestLimit = candidates.allSatisfy { excludedIDs.contains($0.id) } ? 2 : 1
+        for _ in 0..<requestLimit {
+            let batch = prepareBatch(loadBatch: loadBatch)
+            let result = await batch.result
+            pendingBatch = nil
+            try Task.checkCancellation()
+
+            switch result {
+            case .success(let batch):
+                candidates = batch.tracks.filter { !excludedIDs.contains($0.id) }
+                if batch.startsNewCycle {
+                    recentIDs.removeAll()
+                    repeats.removeAll()
+                    if candidates.count > 1, candidates[0].id == lastQueuedTrackID {
+                        candidates.swapAt(0, 1)
+                    }
+                }
+                if let freshIndex {
+                    return candidates.remove(at: freshIndex)
+                }
+                repeats.append(contentsOf: candidates)
+            case .failure(let error):
+                if error is PlaybackSourceError {
+                    throw error
+                }
+                if let track = takeOldestRepeat(from: repeats) {
+                    return track
+                }
+                throw error
+            }
+        }
+
+        guard let track = takeOldestRepeat(from: repeats) else {
+            throw URLError(.cannotParseResponse)
+        }
+        return track
+    }
+
+    private var freshIndex: Int? {
+        candidates.firstIndex { !excludedIDs.contains($0.id) && !recentIDs.contains($0.id) }
+    }
+
+    private func prepareBatch(loadBatch: @escaping BatchLoader) -> Task<TrackCandidateBatch, Error> {
+        if let pendingBatch {
+            return pendingBatch
+        }
+        let task = Task { try await loadBatch() }
+        pendingBatch = task
+        return task
+    }
+
+    private func takeOldestRepeat(from tracks: [TrackCandidate]) -> TrackCandidate? {
+        for id in recentIDs where !excludedIDs.contains(id) {
+            if let track = tracks.first(where: { $0.id == id }) {
+                candidates.removeAll { $0.id == id }
+                return track
+            }
+        }
+        return nil
     }
 }
 
