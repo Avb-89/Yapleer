@@ -1,4 +1,4 @@
-https://github.com/Avb-89/Yapleer/releases/download/Music/Yapleer.dmg
+
 
 # Yapleer
 
@@ -7,7 +7,7 @@ Yapleer — сделанное для себя macOS-приложение для
 
 ## Установка
 
-1. Скачайте `Yapleer.dmg`.
+1. Скачайте [Yapleer.dmg](https://github.com/Avb-89/Yapleer/releases/download/v2.0.0/Yapleer.dmg).
 2. Откройте DMG.
 3. Перетащите `Yapleer.app` в папку `Applications`.
 4. Запустите Yapleer.
